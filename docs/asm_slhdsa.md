@@ -103,8 +103,8 @@ Offset (from STATE_OFFSET)    Size    Region
 +64..+3071                    3008    WOTS+ / FORS working buffers
 +3072..+3391                  320     XMSS pair-stack buffer
 +3392..+3423                  32      HT_ROOT_OFFSET (layer-to-layer XMSS root)
-+3424..+3471                  48      SLH_DIGEST_OFFSET (H_msg output, m ≤ 49)
-+3472..+3503                  32      SLH_PK_FORS_OFFSET (FORS public key, n ≤ 32)
++3424..+3479                  56      SLH_DIGEST_OFFSET (H_msg output, m ≤ 49)
++3480..+3511                  32      SLH_PK_FORS_OFFSET (FORS public key, n ≤ 32)
 ```
 
 The PARAMS slot is populated by `slhSetParams{128f,192f,256f}`. Layout:

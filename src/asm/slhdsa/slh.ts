@@ -51,9 +51,9 @@
 //   +64  .. +3071  WOTS+ / FORS working buffers (wots.ts, fors.ts)
 //   +3072.. +3391  XMSS pair-stack buffer (xmss.ts)
 //   +3392.. +3423  HT_ROOT_OFFSET, layer-to-layer XMSS root (hypertree.ts)
-//   +3424.. +3471  SLH_DIGEST_OFFSET, m-byte H_msg output (this file)
-//                  max m = 49 (256f); allocate 48-byte buffer with slack
-//   +3472.. +3503  SLH_PK_FORS_OFFSET, n-byte FORS public key (this file)
+//   +3424.. +3479  SLH_DIGEST_OFFSET, m-byte H_msg output (this file)
+//                  max m = 49 (256f), rounded up to 56 B
+//   +3480.. +3511  SLH_PK_FORS_OFFSET, n-byte FORS public key (this file)
 //                  max n = 32; carried from fors_pkFromSig to ht_sign / ht_verify
 
 import {
@@ -82,12 +82,13 @@ import {
 
 // ── Working-buffer offsets (STATE region, this file's slice) ───────────────
 
-/** H_msg output: m bytes, max 49 (256f). Slot is 48 B with slack. */
+/** H_msg output: m bytes, max 49 (256f). Slot is 56 B so the 256f digest
+ *  ends before SLH_PK_FORS_OFFSET. */
 const SLH_DIGEST_OFFSET:  i32 = STATE_OFFSET + 3424;
 
 /** FORS public-key carrier: n bytes, max 32 (256f). Lives between
  *  fors_pkFromSig (consumer) and ht_sign / ht_verify (consumer). */
-const SLH_PK_FORS_OFFSET: i32 = STATE_OFFSET + 3472;
+const SLH_PK_FORS_OFFSET: i32 = STATE_OFFSET + 3480;
 
 // ── Per-parameter-set dimension lookups ────────────────────────────────────
 // k / a / h / d / h' fall out of param-set tag; the PARAMS slot in buffers.ts
