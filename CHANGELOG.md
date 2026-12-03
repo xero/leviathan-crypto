@@ -1,5 +1,22 @@
 # Leviathan Crypto Changelog
 
+## v3.0.2
+
+### Security
+
+- **Wiki workflow injection.** The wiki publish workflow passes the
+  `head_commit` author name and email through `env` instead of
+  interpolating them into the shell script, clearing a CodeQL
+  actions-injection alert.
+
+- **Development dependency updates.** Bumps vite, vitest, postcss,
+  brace-expansion, source-map-js, esbuild, eslint, and typescript-eslint
+  (clearing transitive cross-spawn and minimatch advisories), plus cmov in
+  the Rust vector verifier. These are build and test tooling; the published
+  package has no dependencies.
+
+---
+
 ## v3.0.0
 
 ### Added

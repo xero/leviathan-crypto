@@ -24,15 +24,20 @@ jobs:
           token: ${{ secrets.CICD_TOKEN }}
           persist-credentials: true
       - name: configure git
+        # author fields are commit data anyone can set; env keeps them out of the script text
+        env:
+          HEAD_NAME: ${{ github.event.head_commit.author.name }}
+          HEAD_EMAIL: ${{ github.event.head_commit.author.email }}
+          ACTOR: ${{ github.actor }}
         run: |
           # get the last commit author name and email
           cd repo
-          COMMIT_NAME="${{ github.event.head_commit.author.name }}"
-          COMMIT_EMAIL="${{ github.event.head_commit.author.email }}"
+          COMMIT_NAME="$HEAD_NAME"
+          COMMIT_EMAIL="$HEAD_EMAIL"
           # default to actor name if head_commit info is not available (e.g. onDispatch)
           if [ -z "$COMMIT_NAME" ]; then
-            COMMIT_NAME="${{ github.actor }}"
-            COMMIT_EMAIL="${{ github.actor }}@users.noreply.github.com"
+            COMMIT_NAME="$ACTOR"
+            COMMIT_EMAIL="$ACTOR@users.noreply.github.com"
           fi
           git config --global user.name "$COMMIT_NAME"
           git config --global user.email "$COMMIT_EMAIL"
