@@ -42,6 +42,7 @@
 export {
 	getModuleId, getMemoryPages,
 	getInputOffset, getOutOffset, getStateOffset, getScratchOffset,
+	getSigInOffset, getMsgOffset, getMsgSize,
 	getAdrsOffset, getParamsOffset,
 	getParamN, getParamM, getParamSet,
 	slhSetParams128f, slhSetParams192f, slhSetParams256f,
@@ -199,4 +200,7 @@ export {
 	slhKeygenInternal,
 	slhSignInternal,
 	slhVerifyInternal,
+	slhSignBegin, slhSignDigest, slhSignFinish,
+	slhVerifyBegin, slhVerifyFinish,
+	slhMsgAbsorb,
 } from './slh';

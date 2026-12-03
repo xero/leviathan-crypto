@@ -631,11 +631,12 @@ under the library-wide memory-hygiene contract.
 
 Every public method runs the same per-call hygiene cycle:
 
-- INPUT region of the slhdsa WASM module is filled with zeros in the
-  `finally` block. INPUT held the encoded sk on sign paths, encoded pk
-  on verify paths, the M' bytes (which include ctx + message or ctx +
-  OID + prehash), and the staging copy of `optRand`. All are wiped
-  unconditionally.
+- The whole INPUT region of the slhdsa WASM module is filled with zeros
+  in the `finally` block. On sign paths INPUT held the encoded sk and the
+  staging copy of `optRand`; on verify paths it held the encoded pk and
+  the signature. Both paths stream M' (which includes ctx + message or
+  ctx + OID + prehash) through a window inside INPUT, so the last M'
+  chunk sits there too. All are wiped unconditionally.
 - `wipeBuffers()` on the slhdsa WASM module zeros the OUT, STATE, and
   SCRATCH regions. These hold every WOTS+ chain intermediate, every
   FORS Merkle node, every XMSS subtree authentication node, the

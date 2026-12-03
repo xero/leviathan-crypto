@@ -303,6 +303,7 @@ export const UNIT_GROUPS: readonly TestGroup[] = [
 			'test/unit/slhdsa/slhdsa-prehashed.test.ts',
 			'test/unit/slhdsa/slhdsa-hashvariant.test.ts',
 			'test/unit/slhdsa/slhdsa-validation.test.ts',
+			'test/unit/slhdsa/slhdsa-long-msg.test.ts',
 		],
 	},
 	{

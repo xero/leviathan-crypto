@@ -39,7 +39,7 @@ already pass per AGENTS.md §4).
 | Target: | `leviathan-crypto` WebAssembly implementation (AssemblyScript) |
 | Spec: | FIPS 205 (SLH-DSA Standard, August 2024) |
 | Parameter sets: | SLH-DSA-SHAKE-128f, SLH-DSA-SHAKE-192f, SLH-DSA-SHAKE-256f |
-| Test vectors: | NIST ACVP (`SLH-DSA-keyGen-FIPS205`, `SLH-DSA-sigGen-FIPS205`, `SLH-DSA-sigVer-FIPS205`); pin `15c0f3deeefbfa8cb6cd32a99e1ca3b738c66bf0` (v1.1.0.42, 2026-04-16) |
+| Test vectors: | NIST ACVP (`SLH-DSA-keyGen-FIPS205`, `SLH-DSA-sigGen-FIPS205`, `SLH-DSA-sigVer-FIPS205`); pin `15c0f3deeefbfa8cb6cd32a99e1ca3b738c66bf0` (v1.1.0.42, 2026-04-16). Long-message sigGen from RustCrypto `slh-dsa` (`slhdsa_long_msg.ts`, recomputed by `scripts/verify-vectors`) |
 | Hybrid suites: | `MlDsa44SlhDsa128fSuite` (`0x30`), `MlDsa65SlhDsa192fSuite` (`0x31`), `MlDsa87SlhDsa256fSuite` (`0x32`) |
 
 ---
@@ -47,10 +47,12 @@ already pass per AGENTS.md §4).
 ## Buffer Layout and Parameter Selection (`src/asm/slhdsa/buffers.ts`)
 
 - [ ] `INPUT_OFFSET`, `OUT_OFFSET`, `STATE_OFFSET`, `SCRATCH_OFFSET`, `ADRS_OFFSET`, `PARAMS_OFFSET` are pinned constants and do not overlap.
-- [ ] `INPUT_SIZE` is large enough to hold the maximum slhSignInternal layout (sk + M' + opt_rand) for 256f at the maximum supported `msgLen`.
+- [ ] The INPUT streaming slots stay inside INPUT and do not overlap: KEYS at `INPUT_OFFSET` holds at most 5·n = 160 bytes and ends below `SIG_IN_OFFSET` (0x00100); SIG_IN holds up to 49856 bytes and ends at 0x0C3C0, below `MSG_OFFSET` (0x0C400); `MSG_SIZE = INPUT_OFFSET + INPUT_SIZE - MSG_OFFSET` (11264 bytes) ends exactly at `OUT_OFFSET`.
+- [ ] `getSigInOffset`, `getMsgOffset`, and `getMsgSize` return `SIG_IN_OFFSET`, `MSG_OFFSET`, and `MSG_SIZE`.
+- [ ] No streaming path stages M whole. M reaches the sponge only through the MSG window, so `INPUT_SIZE` places no bound on message length (FIPS 205 places none).
 - [ ] `OUT_SIZE` is at least `params.sigBytes` for the largest set (49856 bytes for 256f) with slack for the 6·n keygen output.
-- [ ] `slhSetParams128f` writes `n=16, m=30, paramSet=PARAMSET_128F` into the PARAMS slot in the byte order the §5/§6/§7/§8/§9 algorithms read.
-- [ ] `slhSetParams192f` writes `n=24, m=39, paramSet=PARAMSET_192F`.
+- [ ] `slhSetParams128f` writes `n=16, m=34, paramSet=PARAMSET_128F` into the PARAMS slot in the byte order the §5/§6/§7/§8/§9 algorithms read.
+- [ ] `slhSetParams192f` writes `n=24, m=42, paramSet=PARAMSET_192F`.
 - [ ] `slhSetParams256f` writes `n=32, m=49, paramSet=PARAMSET_256F`.
 - [ ] `getParamN`, `getParamM`, `getParamSet` read the same bytes written by the `slhSetParams*` thunks.
 - [ ] `wipeBuffers` zeros at minimum OUT, STATE, and SCRATCH regions. (INPUT wipe is the TS driver's responsibility per the documented contract in `sign.ts`.)
@@ -73,6 +75,8 @@ already pass per AGENTS.md §4).
 - [ ] `slhPRF(out, pkSeed, skSeed, adrs)` evaluates `SHAKE256(PK.seed || ADRS || SK.seed, 8n)` (FIPS 205 §11.2 Table 4, PRF).
 - [ ] `slhPRFmsg(out, prf, optRand, m, mLen)` evaluates `SHAKE256(SK.prf || opt_rand || M, 8n)` with `opt_rand` mixed in (FIPS 205 §11.2 Table 4, PRF_msg).
 - [ ] `slhHmsg(out, r, pkSeed, pkRoot, m, mLen)` evaluates `SHAKE256(R || PK.seed || PK.root || M, 8m)` and outputs exactly `m` bytes for the active parameter set (FIPS 205 §11.2 Table 4, H_msg).
+- [ ] `slhPRFmsgStart(prf, optRand)` runs `shake256Init()` and absorbs `SK.prf || opt_rand` (n bytes each) without squeezing; `slhHmsgStart(r, pkSeed, pkRoot)` does the same for `R || PK.seed || PK.root`. Neither is a WASM export.
+- [ ] `slhPRFmsg` is exactly `slhPRFmsgStart`, one `keccakAbsorbAt` over M, and an n-byte squeeze; `slhHmsg` is exactly `slhHmsgStart`, one absorb over M, and an m-byte squeeze. Splitting M across several `keccakAbsorbAt` calls yields the same sponge state as one call, so the streamed and single-shot digests are identical.
 - [ ] `tweakableHash` internal helper absorbs in the order `PK.seed → ADRS → tail` and squeezes exactly `n` bytes. The order matches FIPS 205 §11.2 Table 4 and must not be transposed.
 - [ ] Output lengths in `slhHashF / slhHashH / slhHashTl / slhPRF` read from `getParamN()`; output length in `slhHmsg` reads from `getParamM()`.
 
@@ -138,25 +142,31 @@ already pass per AGENTS.md §4).
 - [ ] `mdBytes()` returns `⌈k·a/8⌉` consistent with `params.m` (25, 33, 40 for 128f/192f/256f respectively).
 - [ ] `slhKeygenInternal()` reads `SK.seed || SK.prf || PK.seed` from INPUT (3·n bytes), runs FIPS 205 §9.1 Algorithm 18, and writes `sk = SK.seed || SK.prf || PK.seed || PK.root` followed by `pk = PK.seed || PK.root` to OUT (4·n + 2·n = 6·n bytes).
 - [ ] `slhKeygenInternal` derives `PK.root` via `xmssNode` at the top hypertree layer with the canonical ADRS (`layer = d-1`, `tree_address = 0`, `type = TREE`).
-- [ ] `slhSignInternal(msgLen)` reads `sk (4·n) || M (msgLen) || opt_rand (n)` from INPUT and writes `sig = R || σ_FORS || σ_HT` to OUT (FIPS 205 §9.2 Algorithm 19, sig length `params.sigBytes`).
-- [ ] `slhSignInternal` calls `slhPRFmsg(R, SK.prf, opt_rand, M, msgLen)` to derive `R`, then `slhHmsg(digest, R, PK.seed, PK.root, M, msgLen)` to derive the `m`-byte signing digest.
-- [ ] `slhSignInternal` performs the digest split per FIPS 205 §9.2 Algorithm 19 lines 6-10: `md` = low `mdBytes` bytes; `tmp_idx_tree` = next `treeBytes` bytes; `tmp_idx_leaf` = final `leafBytes` bytes; `idx_tree` masked to `(h − h/d)` bits; `idx_leaf` masked to `h'` bits.
-- [ ] `slhSignInternal` computes M' is NOT applied here, M' construction lives in the TS layer (`constructMPrimePure` / `constructMPrimeHash`); the WASM entry receives the M'-shaped bytes as `M`.
-- [ ] `slhSignInternal` computes `Hmsg` with `PK.seed` and `PK.root` arguments in spec order (FIPS 205 §9.2 Algorithm 19 line 8: `Hmsg(R, PK.seed, PK.root, M)`).
-- [ ] `slhVerifyInternal(msgLen)` reads `pk (2·n) || M (msgLen) || sig (sigBytes)` from INPUT, recomputes the signing digest, runs forsPkFromSig and htVerify, and returns 1 iff verify succeeds.
-- [ ] `slhVerifyInternal` returns 0 on any internal authentication failure (not just on htVerify mismatch); intermediate failures DO NOT leak via exception or trap.
+- [ ] `slhSignBegin()` zeroes ADRS (FIPS 205 §9.2 Algorithm 19 line 1) and opens PRF_msg over `SK.prf` at `INPUT_OFFSET + n` and `opt_rand` at `INPUT_OFFSET + 4·n` (line 3).
+- [ ] `slhMsgAbsorb(len)` traps (`unreachable`) when `len > MSG_SIZE` under an unsigned compare, so a negative `len` traps too; otherwise it absorbs `len` bytes from `MSG_OFFSET` into the open sponge and reads nothing outside the MSG window.
+- [ ] `slhSignDigest()` squeezes n bytes of PRF_msg output into `OUT_OFFSET` as `R` (lines 3-4), then opens H_msg over `R || PK.seed || PK.root` with `PK.seed` at `INPUT_OFFSET + 2·n` and `PK.root` at `INPUT_OFFSET + 3·n`, in spec order (line 5: `H_msg(R, PK.seed, PK.root, M)`).
+- [ ] `slhSignFinish()` squeezes exactly `m` bytes (`getParamM()`, not n) into `SLH_DIGEST_OFFSET` and calls `signFromDigest`, which writes `sig = R || σ_FORS || σ_HT` to OUT (FIPS 205 §9.2 Algorithm 19, sig length `params.sigBytes`).
+- [ ] `slhSignInternal(msgLen)` traps when `msgLen > INPUT_SIZE - 5·n` under an unsigned compare (negative `msgLen` traps too), so `sk (4·n) || M (msgLen) || opt_rand (n)` always ends inside INPUT and never reaches OUT, where `R` is written before H_msg reads M again.
+- [ ] Within its bound, `slhSignInternal` reads `sk || M || opt_rand` from INPUT, derives `R` via `slhPRFmsg` into OUT and the m-byte digest via `slhHmsg(digest, R, PK.seed, PK.root, M, msgLen)`, then calls the same `signFromDigest` as the streaming path.
+- [ ] `signFromDigest` performs the digest split per FIPS 205 §9.2 Algorithm 19 lines 6-10: `md` = low `mdBytes` bytes; `tmp_idx_tree` = next `treeBytes` bytes; `tmp_idx_leaf` = final `leafBytes` bytes; `idx_tree` masked to `(h − h/d)` bits; `idx_leaf` masked to `h'` bits.
+- [ ] M' construction does not happen in WASM. It lives in the TS layer (`constructMPrimePure` / `constructMPrimeHash`); every sign and verify entry point receives the M'-shaped bytes as `M`.
+- [ ] `slhVerifyBegin()` zeroes ADRS (FIPS 205 §9.3 Algorithm 20 line 4) and opens H_msg over `R || PK.seed || PK.root` with `R` as the first n bytes at `SIG_IN_OFFSET`, `PK.seed` at `INPUT_OFFSET`, and `PK.root` at `INPUT_OFFSET + n` (lines 5 and 8).
+- [ ] `slhVerifyFinish()` squeezes `m` bytes into `SLH_DIGEST_OFFSET` and calls `verifyFromDigest` over the signature at `SIG_IN_OFFSET`, which runs forsPkFromSig and htVerify and returns 1 iff verify succeeds.
+- [ ] `slhVerifyInternal(msgLen)` returns 0 before reading M when `msgLen > INPUT_SIZE - 2·n - sigBytes` under an unsigned compare. Within its bound it reads `pk (2·n) || M (msgLen) || sig (sigBytes)` from INPUT, derives the digest via `slhHmsg`, and calls the same `verifyFromDigest` as the streaming path.
+- [ ] The `sigBytes()` helper in `slh.ts` equals `params.sigBytes` (17088 / 35664 / 49856 for 128f / 192f / 256f), so the single-shot verify bound matches the real signature size.
+- [ ] Both verify paths return 0 on any internal authentication failure (not just on htVerify mismatch); intermediate failures DO NOT leak via exception or trap.
 
 ## WASM Public Exports (`src/asm/slhdsa/index.ts`)
 
-- [ ] Re-exports cover only the offsets, parameter setters, ADRS struct, hash family, raw Keccak gates, and the top-level keygen/sign/verify entries; the `_test*` functions exist for the unit suite but are NOT mirrored in the consumer-facing `SlhDsaExports` interface.
+- [ ] Re-exports cover only the offsets (including `getSigInOffset`, `getMsgOffset`, `getMsgSize`), parameter setters, ADRS struct, hash family, raw Keccak gates, and the top-level entries: `slhKeygenInternal`, the streaming `slhSignBegin` / `slhMsgAbsorb` / `slhSignDigest` / `slhSignFinish` / `slhVerifyBegin` / `slhVerifyFinish`, and the single-shot `slhSignInternal` / `slhVerifyInternal`. The `_test*` functions exist for the unit suite but are NOT mirrored in the consumer-facing `SlhDsaExports` interface.
 - [ ] `wipeBuffers` is exported and runs over OUT / STATE / SCRATCH per the buffer-layout contract.
 - [ ] No additional ADRS / FORS / WOTS / XMSS / hypertree intermediate accessors are exposed beyond the documented test-fixture helpers.
 - [ ] Every `_test*` re-export carries an underscore prefix and a comment indicating it is a test-fixture-only export (the `_test*` namespace); none of them appear in `src/ts/slhdsa/types.ts:SlhDsaExports`.
 
 ## TS Parameter Bindings (`src/ts/slhdsa/params.ts`)
 
-- [ ] `SLHDSA128F` constants match FIPS 205 §11.1 Table 2 (`n=16, h=66, d=22, hPrime=3, k=33, a=6, m=30, pkBytes=32, skBytes=64, sigBytes=17088, securityCategory=1`).
-- [ ] `SLHDSA192F` constants match the spec (`n=24, h=66, d=22, hPrime=3, k=33, a=8, m=39, pkBytes=48, skBytes=96, sigBytes=35664, securityCategory=3`).
+- [ ] `SLHDSA128F` constants match FIPS 205 §11.1 Table 2 (`n=16, h=66, d=22, hPrime=3, k=33, a=6, m=34, pkBytes=32, skBytes=64, sigBytes=17088, securityCategory=1`).
+- [ ] `SLHDSA192F` constants match the spec (`n=24, h=66, d=22, hPrime=3, k=33, a=8, m=42, pkBytes=48, skBytes=96, sigBytes=35664, securityCategory=3`).
 - [ ] `SLHDSA256F` constants match the spec (`n=32, h=68, d=17, hPrime=4, k=35, a=9, m=49, pkBytes=64, skBytes=128, sigBytes=49856, securityCategory=5`).
 - [ ] Each `wasmSelector` calls the matching `slhSetParams{128f,192f,256f}` export and not a different parameter set.
 - [ ] `pkBytes = 2·n` and `skBytes = 4·n` for all three sets.
@@ -164,7 +174,7 @@ already pass per AGENTS.md §4).
 
 ## TS Type Surface (`src/ts/slhdsa/types.ts`)
 
-- [ ] `SlhDsaExports` exposes every WASM export the TS surface relies on (`memory`, buffer-offset getters, `wipeBuffers`, parameter-set selectors, ADRS struct, hash family, raw Keccak, and the three top-level entries).
+- [ ] `SlhDsaExports` exposes every WASM export the TS surface relies on (`memory`, buffer-offset getters, `wipeBuffers`, parameter-set selectors, ADRS struct, hash family, raw Keccak, and the top-level entries: keygen, the six streaming sign / verify entries, and the two single-shot entries). The buffer-offset getters include `getSigInOffset`, `getMsgOffset`, and `getMsgSize`.
 - [ ] `SlhDsaExports` does NOT include any `_test*` symbol.
 - [ ] `SlhDsaKeyPair` shape matches `MlDsaKeyPair`: `{ verificationKey: Uint8Array, signingKey: Uint8Array }` with the same naming convention.
 - [ ] `SlhDsaTestExports` is declared as a separate interface with all `_test*` members and is documented as test-only.
@@ -194,19 +204,23 @@ already pass per AGENTS.md §4).
 
 ## TS Sign Driver (`src/ts/slhdsa/sign.ts`)
 
-- [ ] `slhSignInternalTs(x, params, sk, MPrime, optRand)` writes INPUT in the order `sk (4n) || M' (msgLen) || opt_rand (n)`.
-- [ ] `slhSignInternalTs` calls `params.wasmSelector()` BEFORE `x.slhSignInternal(msgLen)` so the active parameter set is loaded into PARAMS first.
+- [ ] `slhSignInternalTs(x, params, sk, MPrime, optRand)` throws `RangeError` before any WASM access when `sk.length !== params.skBytes` or `optRand.length !== params.n`. The public surface validates both first; the driver repeats the check because it is the staging boundary into fixed WASM slots.
+- [ ] `slhSignInternalTs` calls `params.wasmSelector()` BEFORE `x.slhSignBegin()` so the active parameter set is loaded into PARAMS first.
+- [ ] `slhSignInternalTs` writes KEYS as `sk (4n) || opt_rand (n)` at `getInputOffset()`.
+- [ ] `slhSignInternalTs` runs `slhSignBegin`, `absorbMPrime` over M', `slhSignDigest`, `absorbMPrime` over the same M' again, then `slhSignFinish`. It never calls the single-shot `slhSignInternal`, so M' length is unbounded.
+- [ ] `absorbMPrime(x, mem, MPrime)` copies M' into `getMsgOffset()` in consecutive chunks of at most `getMsgSize()` bytes and calls `x.slhMsgAbsorb(chunk.length)` once per chunk, covering every byte of M' exactly once per call.
 - [ ] `slhSignInternalTs` slices out `sigBytes` bytes from OUT and returns a fresh `Uint8Array`.
-- [ ] `slhSignInternalTs` zeroes the full INPUT range (`sk + M' + opt_rand`) in `finally` and calls `x.wipeBuffers()` to clear OUT / STATE / SCRATCH.
+- [ ] `slhSignInternalTs` zeroes the whole INPUT region (`getInputOffset()` up to `getMsgOffset() + getMsgSize()`, covering KEYS, SIG_IN, and MSG) in `finally` and calls `x.wipeBuffers()` to clear OUT / STATE / SCRATCH.
 - [ ] `signWithPrehash(x, params, sk, prehash, ph, ctx, optRand)` builds M' via `constructMPrimeHash` and wipes M' in `finally`.
 - [ ] `signWithPrehash` never wipes `prehash` (caller-owned digest) nor `optRand` (caller-owned in derand, lib-wiped by the caller-side method).
 
 ## TS Verify Driver (`src/ts/slhdsa/verify.ts`)
 
-- [ ] `slhVerifyInternalTs` writes INPUT in the order `pk (2n) || M' (msgLen) || sig (sigBytes)`.
-- [ ] `slhVerifyInternalTs` returns `x.slhVerifyInternal(msgLen) === 1` (boolean), never throws on a wrong signature.
+- [ ] `slhVerifyInternalTs` returns `false` before any WASM access when `pk.length !== params.pkBytes` or `sig.length !== params.sigBytes`. The public surface filters both first; the repeated check keeps an oversize sig from running out of SIG_IN into the MSG window.
+- [ ] `slhVerifyInternalTs` calls `params.wasmSelector()`, writes `pk (2n)` at `getInputOffset()` and `sig (sigBytes)` at `getSigInOffset()`, then runs `slhVerifyBegin`, `absorbMPrime` over M', and `slhVerifyFinish`. It never calls the single-shot `slhVerifyInternal`, so M' length is unbounded.
+- [ ] `slhVerifyInternalTs` returns `x.slhVerifyFinish() === 1` (boolean), never throws on a wrong signature.
 - [ ] `slhVerifyInternalTs` catches every unexpected WASM exception and returns `false` so the public surface stays a pure predicate.
-- [ ] `slhVerifyInternalTs` zeroes INPUT and runs `x.wipeBuffers()` in `finally` for hygiene parity with the sign path.
+- [ ] `slhVerifyInternalTs` zeroes the whole INPUT region (same range as the sign driver) and runs `x.wipeBuffers()` in `finally` for hygiene parity with the sign path.
 - [ ] `verifyWithPrehash` builds M' via `constructMPrimeHash` and wipes M' in `finally`; it never wipes `prehash`.
 
 ## SlhDsaBase Public Surface (`src/ts/slhdsa/index.ts`)
@@ -287,6 +301,7 @@ already pass per AGENTS.md §4).
 - [ ] `test/unit/slhdsa/slhdsa-hashvariant.test.ts` covers HashSLH-DSA across all 12 §10.2.2 pre-hash functions with category-gate enforcement.
 - [ ] `test/unit/slhdsa/slhdsa-prehashed.test.ts` covers byte-identical equivalence between `signHashDeterministic(M, ph)` and `signHashPrehashedDeterministic(H_PH(M), ph)`.
 - [ ] `test/unit/slhdsa/slhdsa-validation.test.ts` covers every validate.ts throw path.
+- [ ] `test/unit/slhdsa/slhdsa-long-msg.test.ts` checks 20 deterministic long-message KATs (`test/vectors/slhdsa_long_msg.ts`, RustCrypto `slh-dsa` outputs that `scripts/verify-vectors` recomputes on every run) across all three sets, with M from 0 to 200000 bytes, including lengths where M' lands on or one byte past a multiple of the MSG window and where `sk || M'` lands on or one byte past the end of INPUT; hedged sign / verify over 200000 bytes; verify rejecting a flipped byte in the first, a middle, and the last chunk; and the `slhSignInternal`, `slhVerifyInternal`, and `slhMsgAbsorb` bounds.
 - [ ] `test/unit/slhdsa/keygen-scratch-wipe.test.ts`, `sign-scratch-wipe.test.ts`, `verify-scratch-wipe.test.ts` confirm INPUT / OUT / STATE / SCRATCH are wiped after every public operation.
 - [ ] `test/unit/sign/sign-slhdsa-*.test.ts` covers the SLH-DSA suite layer (vectors, integration, suite-level error paths).
 - [ ] `test/unit/sign/sign-stream-equivalence-slhdsa.test.ts` confirms `Sign.sign` / `SignStream.finalize` byte-equivalence for the slhdsa-prehash suites.

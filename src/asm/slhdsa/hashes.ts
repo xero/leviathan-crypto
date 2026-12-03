@@ -43,7 +43,7 @@
 // Output lengths come from the active parameter set's PARAMS slot (n from
 // PARAMS_N_OFF, m from PARAMS_M_OFF; populated by slhSetParams{128f,192f,
 // 256f}). Per FIPS 205 §11.1 Table 2: n=16/24/32 for 128f/192f/256f;
-// m=30/39/49 same param-set order.
+// m=34/42/49 same param-set order.
 
 import {
 	getParamN, getParamM,
@@ -101,34 +101,48 @@ export function slhPRF(outPtr: i32, pkSeedPtr: i32, skSeedPtr: i32, adrsPtr: i32
 	tweakableHash(outPtr, pkSeedPtr, adrsPtr, skSeedPtr, getParamN());
 }
 
-/** FIPS 205 §11.2 Table 4. PRFmsg : (SK.prf, opt_rand, M) → n bytes.
- *  Used by slh_sign (§10.1 Algorithm 18 line 5) to derive the randomizer R. */
-export function slhPRFmsg(
-	outPtr: i32, prfPtr: i32, optRandPtr: i32, mPtr: i32, mLen: i32,
-): void {
+// PRFmsg and Hmsg each end in an arbitrary-length M. The *Start halves absorb
+// the fixed-size prefix and leave the sponge open, so a caller can stream M
+// through keccakAbsorbAt in pieces and then squeeze (n bytes for PRFmsg, m
+// for Hmsg). M never has to fit in linear memory at once.
+
+/** FIPS 205 §11.2 Table 4. PRFmsg prefix: absorbs SK.prf || opt_rand. */
+export function slhPRFmsgStart(prfPtr: i32, optRandPtr: i32): void {
 	const n = getParamN();
 	shake256Init();
 	keccakAbsorbAt(prfPtr,     n);
 	keccakAbsorbAt(optRandPtr, n);
-	keccakAbsorbAt(mPtr,       mLen);
-	keccakSqueezeTo(outPtr, n);
 }
 
-/** FIPS 205 §11.2 Table 4. Hmsg : (R, PK.seed, PK.root, M) → m bytes.
- *  Output length is `m` per FIPS 205 §11.1 Table 2 (30/39/49 for 128f/192f/
- *  256f), NOT `n`. Used by slh_sign / slh_verify to compute the digest that
- *  drives FORS+hypertree (§10.1 Algorithm 18 line 6 / Algorithm 20 line 9). */
-export function slhHmsg(
-	outPtr: i32, rPtr: i32, pkSeedPtr: i32, pkRootPtr: i32, mPtr: i32, mLen: i32,
-): void {
+/** FIPS 205 §11.2 Table 4. Hmsg prefix: absorbs R || PK.seed || PK.root. */
+export function slhHmsgStart(rPtr: i32, pkSeedPtr: i32, pkRootPtr: i32): void {
 	const n = getParamN();
-	const m = getParamM();
 	shake256Init();
 	keccakAbsorbAt(rPtr,      n);
 	keccakAbsorbAt(pkSeedPtr, n);
 	keccakAbsorbAt(pkRootPtr, n);
-	keccakAbsorbAt(mPtr,      mLen);
-	keccakSqueezeTo(outPtr, m);
+}
+
+/** FIPS 205 §11.2 Table 4. PRFmsg : (SK.prf, opt_rand, M) → n bytes.
+ *  Derives the randomizer R (§9.2 Algorithm 19 line 3). */
+export function slhPRFmsg(
+	outPtr: i32, prfPtr: i32, optRandPtr: i32, mPtr: i32, mLen: i32,
+): void {
+	slhPRFmsgStart(prfPtr, optRandPtr);
+	keccakAbsorbAt(mPtr, mLen);
+	keccakSqueezeTo(outPtr, getParamN());
+}
+
+/** FIPS 205 §11.2 Table 4. Hmsg : (R, PK.seed, PK.root, M) → m bytes.
+ *  Output length is `m` per FIPS 205 §11.1 Table 2 (34/42/49 for 128f/192f/
+ *  256f), NOT `n`. Computes the digest that drives FORS+hypertree (§9.2
+ *  Algorithm 19 line 5 / §9.3 Algorithm 20 line 8). */
+export function slhHmsg(
+	outPtr: i32, rPtr: i32, pkSeedPtr: i32, pkRootPtr: i32, mPtr: i32, mLen: i32,
+): void {
+	slhHmsgStart(rPtr, pkSeedPtr, pkRootPtr);
+	keccakAbsorbAt(mPtr, mLen);
+	keccakSqueezeTo(outPtr, getParamM());
 }
 
 // ── Direct SHAKE access for substrate gate tests ───────────────────────────

@@ -1249,7 +1249,8 @@ pub fn parse_mldsa_sigver_array(src: &str, export_name: &str) -> Vec<MlDsaSigVer
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// SLH-DSA vectors (slhdsa_keygen.ts, slhdsa_siggen.ts, slhdsa_sigver.ts).
+// SLH-DSA vectors (slhdsa_keygen.ts, slhdsa_siggen.ts, slhdsa_sigver.ts,
+// slhdsa_long_msg.ts).
 //
 // Scope: SHAKE-fast variants (128f / 192f / 256f) only. preHash
 // records carry the original message + hashAlg; the verifier hashes them
@@ -1361,6 +1362,36 @@ pub fn parse_slhdsa_sigver_array(src: &str, export_name: &str) -> Vec<SlhDsaSigV
             signature:           hex::decode(extract_hex(&obj, "signature")).unwrap_or_default(),
             message:             hex::decode(extract_hex(&obj, "message")).unwrap_or_default(),
             context:             hex::decode(extract_hex(&obj, "context")).unwrap_or_default(),
+        })
+        .collect()
+}
+
+// slhdsa_long_msg.ts stores the message as a length only (the bytes follow a
+// fixed formula) and the signature as its SHA-256, so the record carries no
+// sk or signature fields. `seed` is SK.seed || SK.prf || PK.seed.
+#[derive(Debug, Clone, Default)]
+pub struct SlhDsaLongMsgVector {
+    pub tc_id:         u32,
+    pub parameter_set: String,
+    pub seed:          Vec<u8>,
+    pub pk:            Vec<u8>,
+    pub msg_len:       u32,
+    pub ctx:           Vec<u8>,
+    pub sig_sha256:    Vec<u8>,
+}
+
+pub fn parse_slhdsa_long_msg_array(src: &str, export_name: &str) -> Vec<SlhDsaLongMsgVector> {
+    let Some(body) = locate_array_body(src, export_name) else { return Vec::new(); };
+    split_top_level_objects(body)
+        .into_iter()
+        .map(|obj| SlhDsaLongMsgVector {
+            tc_id:         extract_int(&obj, "tcId").unwrap_or(0),
+            parameter_set: extract_string(&obj, "parameterSet"),
+            seed:          hex::decode(extract_hex(&obj, "seed")).unwrap_or_default(),
+            pk:            hex::decode(extract_hex(&obj, "pk")).unwrap_or_default(),
+            msg_len:       extract_int(&obj, "msgLen").unwrap_or(0),
+            ctx:           hex::decode(extract_hex(&obj, "ctx")).unwrap_or_default(),
+            sig_sha256:    hex::decode(extract_hex(&obj, "sigSha256")).unwrap_or_default(),
         })
         .collect()
 }

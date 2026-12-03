@@ -21,23 +21,24 @@
 //
 // src/ts/slhdsa/sign.ts
 //
-// SLH-DSA sign drivers, FIPS 205 §10.2 wrappers around the WASM
-// slhSignInternal entry point (FIPS 205 §9.2 Algorithm 19).
+// SLH-DSA sign drivers, FIPS 205 §10.2 wrappers around the WASM streaming
+// sign entry points (FIPS 205 §9.2 Algorithm 19).
 //
 // Two drivers:
-//   • slhSignInternalTs, writes (sk ‖ M' ‖ opt_rand) into INPUT, runs
-//     slhSignInternal, copies sig out of OUT, wipes INPUT scratch and
-//     WASM buffers in finally. M' here is the already-domain-separated
-//     bytes (constructMPrimePure for pure mode, constructMPrimeHash for
-//     HashSLH-DSA mode), produced by the caller.
+//   • slhSignInternalTs, stages sk ‖ opt_rand in INPUT, streams M' through
+//     the MSG window (twice: PRF_msg, then H_msg), copies sig out of OUT,
+//     wipes INPUT and WASM buffers in finally. M' here is the already-
+//     domain-separated bytes (constructMPrimePure for pure mode,
+//     constructMPrimeHash for HashSLH-DSA mode), produced by the caller.
+//     FIPS 205 places no bound on |M'|, and neither does this driver.
 //   • signWithPrehash, builds the HashSLH-DSA M' from (digest, oid(ph),
 //     ctx) and forwards to slhSignInternalTs. Mirrors
 //     src/ts/mldsa/sign.ts:signWithPrehash.
 //
 // Buffer hygiene:
-//   - INPUT region zeroed before return (lib wipe; sk + M' + opt_rand all
-//     land there). slhdsa's WASM-side wipeBuffers() handles OUT / STATE /
-//     SCRATCH but NOT INPUT (see src/asm/slhdsa/buffers.ts comment).
+//   - INPUT region zeroed before return (lib wipe; sk, opt_rand and the last
+//     M' chunk land there). slhdsa's WASM-side wipeBuffers() handles OUT /
+//     STATE / SCRATCH but NOT INPUT (see src/asm/slhdsa/buffers.ts comment).
 //   - PH_M and M' are lib-allocated TS-side buffers; wiped in finally.
 //   - Lib does NOT wipe caller's sk / msg / ctx / digest / opt_rand.
 
@@ -47,14 +48,27 @@ import { wipe } from '../utils.js';
 import { type PreHashAlgorithm, constructMPrimeHash } from './prehash.js';
 
 /**
- * Drive slhSignInternal with caller-built M' bytes plus opt_rand.
+ * Feed M' to the open WASM sponge in MSG-window-sized chunks. Staging M'
+ * whole would make linear memory the message-length limit.
+ */
+export function absorbMPrime(x: SlhDsaExports, mem: Uint8Array, MPrime: Uint8Array): void {
+	const off = x.getMsgOffset(), max = x.getMsgSize();
+	for (let p = 0; p < MPrime.length; p += max) {
+		const c = MPrime.subarray(p, p + max);
+		mem.set(c, off);
+		x.slhMsgAbsorb(c.length);
+	}
+}
+
+/**
+ * Sign caller-built M' bytes with opt_rand via the streaming entry points.
  *
- * Layout written into INPUT (per src/asm/slhdsa/slh.ts §slhSignInternal):
- *   INPUT = sk (4n) ‖ M' (msgLen) ‖ opt_rand (n)
+ * Layout (per src/asm/slhdsa/slh.ts §slh_sign_internal):
+ *   INPUT_OFFSET = sk (4n) ‖ opt_rand (n); M' chunks at MSG_OFFSET
  *
- * `sk` must be exactly `params.skBytes` bytes; `optRand` must be exactly
- * `params.n` bytes. The caller is responsible for those length contracts
- * (the public surface validates before this driver runs).
+ * `sk` must be exactly `params.skBytes` bytes and `optRand` exactly
+ * `params.n` bytes. The public surface validates both first; this driver
+ * re-checks because it is the staging boundary into fixed WASM slots.
  *
  * Returns a fresh `sigBytes`-long Uint8Array sliced out of OUT. The
  * finally block wipes the INPUT region (which held the secret sk and
@@ -68,33 +82,35 @@ export function slhSignInternalTs(
 	MPrime:  Uint8Array,
 	optRand: Uint8Array,
 ): Uint8Array {
+	if (sk.length !== params.skBytes || optRand.length !== params.n)
+		throw new RangeError('leviathan-crypto: SLH-DSA sk / opt_rand length mismatch');
 	const inOff  = x.getInputOffset();
 	const outOff = x.getOutOffset();
-	const skLen  = params.skBytes;
-	const nLen   = params.n;
-	const msgLen = MPrime.length;
-	const inputTotal = skLen + msgLen + nLen;
+	const inEnd  = x.getMsgOffset() + x.getMsgSize();
 
 	const mem = new Uint8Array(x.memory.buffer);
 	try {
 		// Bind active parameter set into the WASM PARAMS slot. WASM dimension
 		// lookups (slhK, slhA, slhD, slhHPrime) all read from PARAMS, so this
-		// must precede slhSignInternal.
+		// must precede slhSignBegin.
 		params.wasmSelector();
 
 		mem.set(sk,      inOff);
-		mem.set(MPrime,  inOff + skLen);
-		mem.set(optRand, inOff + skLen + msgLen);
+		mem.set(optRand, inOff + params.skBytes);
 
-		x.slhSignInternal(msgLen);
+		x.slhSignBegin();
+		absorbMPrime(x, mem, MPrime);
+		x.slhSignDigest();
+		absorbMPrime(x, mem, MPrime);
+		x.slhSignFinish();
 
 		return mem.slice(outOff, outOff + params.sigBytes);
 	} finally {
-		// INPUT held sk (secret) + M' (caller input, includes ctx + message)
-		// + opt_rand (sensitive: PK.seed in det mode, fresh randomness in
-		// hedged mode, caller-owned in derand mode). The lib wipes its own
-		// staging copy unconditionally so a later op cannot read these bytes.
-		mem.fill(0, inOff, inOff + inputTotal);
+		// INPUT held sk (secret), opt_rand (sensitive: PK.seed in det mode,
+		// fresh randomness in hedged mode, caller-owned in derand mode) and
+		// the last M' chunk. The lib wipes its own staging copy
+		// unconditionally so a later op cannot read these bytes.
+		mem.fill(0, inOff, inEnd);
 		// OUT / STATE / SCRATCH all held secret-derived intermediates.
 		x.wipeBuffers();
 	}
