@@ -25,14 +25,18 @@
 // Independent linear memory starting at offset 0. 2 pages = 128 KB.
 //
 // FIPS 205, Stateless Hash-Based Digital Signature Standard.
-// Layout: verify(M, sig, pk) co-locates pk+M+sig in INPUT and ACVP messages
-// reach 8 KB, so the verify input lands at ~58 KB worst-case. INPUT is sized
-// at 60 KB; OUT/STATE/SCRATCH fill the rest of the 2 WASM pages (128 KB):
+// FIPS 205 places no bound on |M|, so the streaming entry points never hold
+// M whole: M passes through the MSG window in chunks while keys, opt_rand and
+// the verify signature sit in fixed INPUT slots. OUT/STATE/SCRATCH fill the
+// rest of the 2 WASM pages (128 KB):
 //
 //   Offset    Size      Region        Purpose
-//   0x00000   60 KB     INPUT         sk || M || opt_rand staging for sign;
-//                                     pk || M || sig staging for verify (worst-case
-//                                     for 256f sigVer: 64 + 8192 + 49856 = 58112 B)
+//   0x00000   60 KB     INPUT         streaming slots below; the single-shot
+//                                     entry points use the whole region as
+//                                     sk || M || opt_rand or pk || M || sig
+//     0x00000   256 B     KEYS        sk || opt_rand (sign), pk (verify)
+//     0x00100   49 KB     SIG_IN      verify signature (49856 max, ends 0x0C3C0)
+//     0x0C400   11 KB     MSG         M chunk window
 //   0x0F000   52 KB     OUT           signature output (49856 max for 256f + slack)
 //   0x1C000   4 KB      STATE         working state, current ADRS, hypertree path,
 //                                     FORS auth, PARAMS slot
@@ -51,11 +55,16 @@
 
 // ── User-facing regions ─────────────────────────────────────────────────────
 
-/** sk || M || opt_rand staging for sign; pk || M || sig staging for verify.
- *  ACVP corpus has messages up to 8 KB, so 256f sigVer worst-case input is
- *  pk (64) + M (8192) + sig (49856) = 58112 B. 60 KB gives ~2.4 KB of slack. */
+/** Caller staging. The single-shot entry points reject any layout that would
+ *  run past INPUT_SIZE, since OUT is written before M is read a second time. */
 export const INPUT_OFFSET:   i32 = 0x00000;
 export const INPUT_SIZE:     i32 = 0x0F000;   // 60 KB
+
+/** Streaming slots. KEYS at INPUT_OFFSET holds at most 5n = 160 B; MSG runs
+ *  to the end of INPUT (11 KB). */
+export const SIG_IN_OFFSET:  i32 = 0x00100;
+export const MSG_OFFSET:     i32 = 0x0C400;
+export const MSG_SIZE:       i32 = INPUT_OFFSET + INPUT_SIZE - MSG_OFFSET;
 
 /** Signature output, max sig is 49856 B (256f) per FIPS 205 §9 sigEncode. */
 export const OUT_OFFSET:     i32 = 0x0F000;
@@ -126,6 +135,9 @@ export function getMemoryPages():    i32 { return memory.size(); }
 
 export function getInputOffset():    i32 { return INPUT_OFFSET;   }
 export function getOutOffset():      i32 { return OUT_OFFSET;     }
+export function getSigInOffset():    i32 { return SIG_IN_OFFSET;  }
+export function getMsgOffset():      i32 { return MSG_OFFSET;     }
+export function getMsgSize():        i32 { return MSG_SIZE;       }
 export function getStateOffset():    i32 { return STATE_OFFSET;   }
 export function getScratchOffset():  i32 { return SCRATCH_OFFSET; }
 export function getAdrsOffset():     i32 { return ADRS_OFFSET;    }

@@ -1,9 +1,9 @@
 // Independent verifier for SLH-DSA (FIPS 205) vectors.
 //
-// Reads `slhdsa_keygen.ts`, `slhdsa_siggen.ts`, and `slhdsa_sigver.ts`
-// (parsed by `parse::parse_slhdsa_*_array`) and runs each record through
-// RustCrypto's `slh-dsa` crate. Scope: SHAKE-fast variants
-// (SLH-DSA-SHAKE-{128f,192f,256f}) only.
+// Reads `slhdsa_keygen.ts`, `slhdsa_siggen.ts`, `slhdsa_sigver.ts`, and
+// `slhdsa_long_msg.ts` (parsed by `parse::parse_slhdsa_*_array`) and runs
+// each record through RustCrypto's `slh-dsa` crate. Scope: SHAKE-fast
+// variants (SLH-DSA-SHAKE-{128f,192f,256f}) only.
 //
 // The verifier reproduces ACVP's expected outputs byte-for-byte:
 //
@@ -22,6 +22,11 @@
 //            (sig_bytes), then slh_verify_internal(M', sig). The bool is
 //            compared to ACVP `testPassed`.
 //
+//   longMsg, keygen as above from the record's 3n-byte seed, M rebuilt
+//            from msgLen, then pure-mode deterministic slh_sign_internal.
+//            pk and SHA-256(signature) are compared to `pk` / `sigSha256`
+//            and the signature must pass try_verify_with_context.
+//
 // HashSLH-DSA (preHash) records compose the M' manually here, since the
 // crate does not expose a hash-and-sign convenience wrapper. The OID +
 // digest-length table comes from FIPS 205 §10.2 (which aligns with
@@ -34,12 +39,12 @@
 // verifiers agree, the vector transcription is correct.
 
 use slh_dsa::{
-    Shake128f, Shake192f, Shake256f,
+    ParameterSet, Shake128f, Shake192f, Shake256f,
     Signature, SigningKey, VerifyingKey,
 };
 
 use crate::byte_diff::log_byte_diff;
-use crate::parse::{SlhDsaKeyGenVector, SlhDsaSigGenVector, SlhDsaSigVerVector};
+use crate::parse::{SlhDsaKeyGenVector, SlhDsaLongMsgVector, SlhDsaSigGenVector, SlhDsaSigVerVector};
 
 // ────────────────────────────────────────────────────────────────────────────
 // HashSLH-DSA pre-hash table (FIPS 205 §10.2, OID alignment per §10.2 Table 11
@@ -294,3 +299,81 @@ fn finalize(log: &mut Vec<String>, computed: bool, expected: bool) -> (bool, Vec
 slhdsa_verifier!(Shake128f, verify_keygen_128f, verify_siggen_128f, verify_sigver_128f);
 slhdsa_verifier!(Shake192f, verify_keygen_192f, verify_siggen_192f, verify_sigver_192f);
 slhdsa_verifier!(Shake256f, verify_keygen_256f, verify_siggen_256f, verify_sigver_256f);
+
+// ────────────────────────────────────────────────────────────────────────────
+// Long-message sigGen (slhdsa_long_msg.ts). One array mixes all three
+// parameter sets, so dispatch is on the record's parameterSet string rather
+// than on a per-set function name.
+// ────────────────────────────────────────────────────────────────────────────
+
+pub fn verify_long_msg(v: &SlhDsaLongMsgVector) -> (bool, Vec<String>) {
+    match v.parameter_set.as_str() {
+        "SLH-DSA-SHAKE-128f" => long_msg::<Shake128f>(v, 16),
+        "SLH-DSA-SHAKE-192f" => long_msg::<Shake192f>(v, 24),
+        "SLH-DSA-SHAKE-256f" => long_msg::<Shake256f>(v, 32),
+        other => (false, vec![
+            format!("━━━ slhdsa long-msg tcId {} ━━━", v.tc_id),
+            format!("  ✗ unsupported parameterSet '{other}'"),
+        ]),
+    }
+}
+
+fn long_msg<P: ParameterSet>(v: &SlhDsaLongMsgVector, n: usize) -> (bool, Vec<String>) {
+    use sha2::{Digest, Sha256};
+
+    let mut log = Vec::new();
+    log.push(format!(
+        "━━━ slhdsa long-msg tcId {} ({}, msgLen={}, ctxLen={}) ━━━",
+        v.tc_id, v.parameter_set, v.msg_len, v.ctx.len(),
+    ));
+
+    // slh_keygen_internal panics on a wrong-size seed; fail the record instead.
+    if v.seed.len() != 3 * n || v.sig_sha256.len() != 32 {
+        log.push(format!(
+            "  ✗ malformed record: seed {} B (want {}), sigSha256 {} B (want 32)",
+            v.seed.len(), 3 * n, v.sig_sha256.len(),
+        ));
+        return (false, log);
+    }
+
+    let (sk_seed, sk_prf, pk_seed) = (&v.seed[..n], &v.seed[n..2 * n], &v.seed[2 * n..]);
+    let sk = SigningKey::<P>::slh_keygen_internal(sk_seed, sk_prf, pk_seed);
+    let pk_bytes: Vec<u8> = sk.as_ref().to_bytes().as_slice().to_vec();
+
+    // The vector file stores only msgLen; this formula is the one its header
+    // documents.
+    let msg: Vec<u8> = (0..v.msg_len as usize).map(|i| ((i * 131 + 7) & 0xff) as u8).collect();
+
+    let m_prime = match build_m_prime("external", "pure", "none", &msg, &v.ctx) {
+        Ok(m)  => m,
+        Err(e) => { log.push(format!("  ✗ M' build failed: {e}")); return (false, log); }
+    };
+
+    // opt_rand = PK.seed passed explicitly (FIPS 205 §9.2 Algorithm 19,
+    // deterministic variant) so the record does not lean on the crate's
+    // None-substitution default.
+    let sig = sk.slh_sign_internal(&[&m_prime], Some(pk_seed));
+    let sig_bytes: Vec<u8> = sig.to_bytes().as_slice().to_vec();
+    let digest = Sha256::digest(&sig_bytes).to_vec();
+
+    // The public §10.3 verify path frames M' inside the crate, so a pass here
+    // also cross-checks build_m_prime's pure-mode framing.
+    let verified = sk.as_ref().try_verify_with_context(&msg, &v.ctx, &sig).is_ok();
+
+    log_byte_diff(&mut log, "pk", &pk_bytes, &v.pk);
+    log_byte_diff(&mut log, "sigSha256", &digest, &v.sig_sha256);
+    if !verified {
+        log.push("  ✗ signature failed try_verify_with_context".to_string());
+    }
+
+    if pk_bytes == v.pk && digest == v.sig_sha256 && verified {
+        log.push(format!(
+            "  ✓ pk and SHA-256 of signature ({} B) match, signature verifies",
+            sig_bytes.len(),
+        ));
+        (true, log)
+    } else {
+        log.push("  ✗ FAIL".to_string());
+        (false, log)
+    }
+}

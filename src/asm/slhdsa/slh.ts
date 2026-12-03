@@ -34,16 +34,23 @@
 //     SK     = SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root          (FIPS 205 §9.1 fig 15)
 //     PK     = PK.seed ‖ PK.root                             (FIPS 205 §9.1 fig 16)
 //
-//   slhSignInternal(msgLen):
-//     INPUT  = SK (4·n) ‖ M (msgLen) ‖ opt_rand (n)
+//   slhSignBegin / slhMsgAbsorb / slhSignDigest / slhSignFinish (streaming):
+//     INPUT  = SK (4·n) ‖ opt_rand (n) at INPUT_OFFSET, M chunks at MSG_OFFSET
 //     OUT    = SIG (sigBytes)
 //     SIG    = R (n) ‖ SIG_FORS (k·(a+1)·n) ‖ SIG_HT ((h + d·len)·n)
 //     opt_rand is whatever the caller wrote: random n bytes for hedged,
 //     PK.seed for deterministic, caller-chosen for derand (FIPS 205 §9.2).
 //
-//   slhVerifyInternal(msgLen):
-//     INPUT  = PK (2·n) ‖ M (msgLen) ‖ SIG (sigBytes)
+//   slhVerifyBegin / slhMsgAbsorb / slhVerifyFinish (streaming):
+//     INPUT  = PK (2·n) at INPUT_OFFSET, SIG (sigBytes) at SIG_IN_OFFSET,
+//              M chunks at MSG_OFFSET
 //     return 1 if verify ok, else 0
+//
+//   slhSignInternal(msgLen), single-shot, msgLen ≤ INPUT_SIZE - 5·n:
+//     INPUT  = SK (4·n) ‖ M (msgLen) ‖ opt_rand (n); OUT as above
+//
+//   slhVerifyInternal(msgLen), single-shot, msgLen ≤ INPUT_SIZE - 2·n - sigBytes:
+//     INPUT  = PK (2·n) ‖ M (msgLen) ‖ SIG (sigBytes)
 //
 // Working-state offsets (STATE region, base = STATE_OFFSET):
 //   +0   .. +31    ADRS canonical scratch (set up by buffers.ts)
@@ -57,18 +64,22 @@
 //                  max n = 32; carried from fors_pkFromSig to ht_sign / ht_verify
 
 import {
-	INPUT_OFFSET, OUT_OFFSET, STATE_OFFSET,
+	INPUT_OFFSET, INPUT_SIZE, OUT_OFFSET, STATE_OFFSET,
+	SIG_IN_OFFSET, MSG_OFFSET, MSG_SIZE,
 	ADRS_OFFSET, ADRS_SIZE,
-	getParamN, getParamSet,
+	getParamN, getParamM, getParamSet,
 	PARAMSET_128F, PARAMSET_192F,
 } from './buffers';
+import {
+	keccakAbsorbAt, keccakSqueezeTo,
+} from './keccak';
 import {
 	ADRS_FORS_TREE,
 	adrsSetLayerAddress, adrsSetTreeAddr,
 	adrsSetType, adrsSetKeyPairAddress,
 } from './address';
 import {
-	slhPRFmsg, slhHmsg,
+	slhPRFmsg, slhHmsg, slhPRFmsgStart, slhHmsgStart,
 } from './hashes';
 import {
 	xmssNode,
@@ -146,6 +157,15 @@ const SLH_PK_FORS_OFFSET: i32 = STATE_OFFSET + 3472;
 	return (hhd + 7) >> 3;
 }
 
+// FIPS 205 §9.2 SIG = R (n) ‖ SIG_FORS (k·(a+1)·n) ‖ SIG_HT ((h + d·len)·n)
+// with h = d·h' and len = 2n + 3 (§5, lg_w = 4): 17088 / 35664 / 49856 B.
+// Bounds the single-shot verify layout.
+@inline function sigBytes(): i32 {
+	const n = getParamN();
+	const d = slhD();
+	return n * (1 + slhK() * (slhA() + 1) + d * slhHPrime() + d * (2 * n + 3));
+}
+
 // FIPS 205 §11.1 fast variants: ceil(h/(8*d)) = ceil(h'/8) == 1, so
 // tmp_idx_leaf is one byte; the digest split loads it via load<u8>.
 
@@ -205,9 +225,62 @@ export function slhKeygenInternal(): void {
 // The caller picks opt_rand semantics: random n bytes for hedged signing
 // (FIPS 205 §9.2 "addrnd"), PK.seed for the deterministic variant (line 2),
 // or caller-supplied for derand (CAVP / ACVP). The WASM does not inspect
-// opt_rand contents; it just reads n bytes from INPUT + 4n + msgLen.
+// opt_rand contents.
+//
+// Streaming form, which the TS layer uses for every message:
+//   KEYS = SK (4·n) ‖ opt_rand (n) at INPUT_OFFSET
+//   slhSignBegin()
+//   slhMsgAbsorb(len) for each M chunk staged at MSG_OFFSET
+//   slhSignDigest()
+//   slhMsgAbsorb(len) for each M chunk again
+//   slhSignFinish()
+// M is absorbed twice because H_msg (line 5) takes R, and R is PRF_msg over
+// all of M (line 3).
 
+/** Absorb `len` bytes of M from the MSG window into the open sponge. */
+export function slhMsgAbsorb(len: i32): void {
+	if (<u32>len > <u32>MSG_SIZE) unreachable();
+	keccakAbsorbAt(MSG_OFFSET, len);
+}
+
+export function slhSignBegin(): void {
+	const n = getParamN();
+	// FIPS 205 §9.2 Algorithm 19 line 1: ADRS ← toByte(0, 32)
+	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
+	// FIPS 205 §9.2 Algorithm 19 line 3: PRF_msg(SK.prf, opt_rand, M) prefix
+	slhPRFmsgStart(INPUT_OFFSET + n, INPUT_OFFSET + n * 4);
+}
+
+export function slhSignDigest(): void {
+	const n = getParamN();
+	// FIPS 205 §9.2 Algorithm 19 lines 3-4: R ← PRF_msg(...); SIG ← R
+	keccakSqueezeTo(OUT_OFFSET, n);
+	// FIPS 205 §9.2 Algorithm 19 line 5: H_msg(R, PK.seed, PK.root, M) prefix
+	slhHmsgStart(OUT_OFFSET, INPUT_OFFSET + n * 2, INPUT_OFFSET + n * 3);
+}
+
+export function slhSignFinish(): void {
+	// FIPS 205 §9.2 Algorithm 19 line 5: digest is m bytes, not n
+	keccakSqueezeTo(SLH_DIGEST_OFFSET, getParamM());
+	signFromDigest(INPUT_OFFSET, INPUT_OFFSET + getParamN() * 2);
+}
+
+/** Single-shot form over INPUT = SK (4·n) ‖ M (msgLen) ‖ opt_rand (n). R lands
+ *  in OUT before H_msg reads M again, so the whole layout must end inside
+ *  INPUT; a longer msgLen traps rather than hash an overwritten M. */
 export function slhSignInternal(msgLen: i32): void {
+	const n = getParamN();
+	if (<u32>msgLen > <u32>(INPUT_SIZE - n * 5)) unreachable();
+	const mPtr = INPUT_OFFSET + n * 4;
+	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
+	slhPRFmsg(OUT_OFFSET, INPUT_OFFSET + n, mPtr + msgLen, mPtr, msgLen);
+	slhHmsg(SLH_DIGEST_OFFSET, OUT_OFFSET, INPUT_OFFSET + n * 2, INPUT_OFFSET + n * 3, mPtr, msgLen);
+	signFromDigest(INPUT_OFFSET, INPUT_OFFSET + n * 2);
+}
+
+// FIPS 205 §9.2 Algorithm 19 lines 6-18, driven by the m-byte digest at
+// SLH_DIGEST_OFFSET. R already sits at OUT; SIG_FORS and SIG_HT follow it.
+function signFromDigest(skSeed: i32, pkSeed: i32): void {
 	const n  = getParamN();
 	const k  = slhK();
 	const a  = slhA();
@@ -215,30 +288,8 @@ export function slhSignInternal(msgLen: i32): void {
 	const md = mdBytes();
 	const tb = treeBytes();
 
-	const skSeed  = INPUT_OFFSET + 0;
-	const skPrf   = INPUT_OFFSET + n;
-	const pkSeed  = INPUT_OFFSET + n * 2;
-	const pkRoot  = INPUT_OFFSET + n * 3;
-	const mPtr    = INPUT_OFFSET + n * 4;
-	const optRand = INPUT_OFFSET + n * 4 + msgLen;
-
-	const rOut       = OUT_OFFSET;
 	const sigForsOut = OUT_OFFSET + n;
 	const sigHtOut   = OUT_OFFSET + n + k * (a + 1) * n;
-
-	// FIPS 205 §9.2 Algorithm 19 line 1: ADRS ← toByte(0, 32)
-	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
-
-	// FIPS 205 §9.2 Algorithm 19 lines 2-4: R ← PRF_msg(SK.prf, opt_rand, M);
-	// SIG ← R. The opt_rand substitution for the deterministic variant is the
-	// caller's responsibility (TS layer writes opt_rand = PK.seed); the WASM
-	// reads whatever is in INPUT + 4n + msgLen unconditionally.
-	slhPRFmsg(rOut, skPrf, optRand, mPtr, msgLen);
-
-	// FIPS 205 §9.2 Algorithm 19 line 5: digest ← H_msg(R, PK.seed, PK.root, M).
-	// H_msg output length is m bytes (PARAMS_M_OFF), not n; SLH_DIGEST_OFFSET
-	// holds it for the bit-extraction lines that follow.
-	slhHmsg(SLH_DIGEST_OFFSET, rOut, pkSeed, pkRoot, mPtr, msgLen);
 
 	// FIPS 205 §9.2 Algorithm 19 lines 6-10: split digest into md / tmp_idx_tree /
 	// tmp_idx_leaf, then idx_tree ← toInt(tmp_idx_tree, tb) mod 2^(h-h/d) and
@@ -293,8 +344,42 @@ export function slhSignInternal(msgLen: i32): void {
 // layout assumes that contract holds. ht_verify already runs the constant-
 // time PK.root comparison so the verifier surface is branch-free on the
 // secret-equivalence path.
+//
+// Streaming form, which the TS layer uses for every message:
+//   KEYS = PK (2·n) at INPUT_OFFSET, SIG (sigBytes) at SIG_IN_OFFSET
+//   slhVerifyBegin()
+//   slhMsgAbsorb(len) for each M chunk staged at MSG_OFFSET
+//   slhVerifyFinish() returns 1 / 0
 
+export function slhVerifyBegin(): void {
+	const n = getParamN();
+	// FIPS 205 §9.3 Algorithm 20 line 4: ADRS ← toByte(0, 32)
+	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
+	// FIPS 205 §9.3 Algorithm 20 lines 5, 8: R ← SIG[0..n];
+	// H_msg(R, PK.seed, PK.root, M) prefix
+	slhHmsgStart(SIG_IN_OFFSET, INPUT_OFFSET, INPUT_OFFSET + n);
+}
+
+export function slhVerifyFinish(): i32 {
+	keccakSqueezeTo(SLH_DIGEST_OFFSET, getParamM());
+	return verifyFromDigest(SIG_IN_OFFSET, INPUT_OFFSET, INPUT_OFFSET + getParamN());
+}
+
+/** Single-shot form over INPUT = PK (2·n) ‖ M (msgLen) ‖ SIG (sigBytes).
+ *  A layout that would run past INPUT does not authenticate. */
 export function slhVerifyInternal(msgLen: i32): i32 {
+	const n = getParamN();
+	if (<u32>msgLen > <u32>(INPUT_SIZE - n * 2 - sigBytes())) return 0;
+	const mPtr   = INPUT_OFFSET + n * 2;
+	const sigPtr = mPtr + msgLen;
+	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
+	slhHmsg(SLH_DIGEST_OFFSET, sigPtr, INPUT_OFFSET, INPUT_OFFSET + n, mPtr, msgLen);
+	return verifyFromDigest(sigPtr, INPUT_OFFSET, INPUT_OFFSET + n);
+}
+
+// FIPS 205 §9.3 Algorithm 20 lines 9-18, driven by the m-byte digest at
+// SLH_DIGEST_OFFSET.
+function verifyFromDigest(sigPtr: i32, pkSeed: i32, pkRoot: i32): i32 {
 	const n  = getParamN();
 	const k  = slhK();
 	const a  = slhA();
@@ -302,21 +387,8 @@ export function slhVerifyInternal(msgLen: i32): i32 {
 	const md = mdBytes();
 	const tb = treeBytes();
 
-	const pkSeed = INPUT_OFFSET + 0;
-	const pkRoot = INPUT_OFFSET + n;
-	const mPtr   = INPUT_OFFSET + n * 2;
-	const sigPtr = INPUT_OFFSET + n * 2 + msgLen;
-
-	const r        = sigPtr;
-	const sigFors  = sigPtr + n;
-	const sigHt    = sigPtr + n + k * (a + 1) * n;
-
-	// FIPS 205 §9.3 Algorithm 20 lines 4-7: ADRS ← toByte(0, 32);
-	// R, SIG_FORS, SIG_HT are slices of SIG.
-	memory.fill(ADRS_OFFSET, 0, ADRS_SIZE);
-
-	// FIPS 205 §9.3 Algorithm 20 line 8: digest ← H_msg(R, PK.seed, PK.root, M)
-	slhHmsg(SLH_DIGEST_OFFSET, r, pkSeed, pkRoot, mPtr, msgLen);
+	const sigFors = sigPtr + n;
+	const sigHt   = sigPtr + n + k * (a + 1) * n;
 
 	// FIPS 205 §9.3 Algorithm 20 lines 9-13: split digest, mask idx_tree /
 	// idx_leaf to the per-set bit widths.

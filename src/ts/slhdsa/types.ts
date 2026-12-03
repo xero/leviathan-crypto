@@ -39,6 +39,9 @@ export interface SlhDsaExports {
 	getMemoryPages:    () => number
 	getInputOffset:    () => number
 	getOutOffset:      () => number
+	getSigInOffset:    () => number
+	getMsgOffset:      () => number
+	getMsgSize:        () => number
 	getStateOffset:    () => number
 	getScratchOffset:  () => number
 	getAdrsOffset:     () => number
@@ -109,6 +112,14 @@ export interface SlhDsaExports {
 	slhKeygenInternal: () => void
 	slhSignInternal:   (msgLen: number) => void
 	slhVerifyInternal: (msgLen: number) => number
+
+	// Streaming §9.2 / §9.3 entry points; M passes through the MSG window.
+	slhSignBegin:      () => void
+	slhSignDigest:     () => void
+	slhSignFinish:     () => void
+	slhVerifyBegin:    () => void
+	slhVerifyFinish:   () => number
+	slhMsgAbsorb:      (len: number) => void
 }
 
 /** SLH-DSA key pair returned by keygen / keygenDerand. */

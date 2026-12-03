@@ -431,6 +431,52 @@ fn run_slhdsa(use_color: bool) -> bool {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// SLH-DSA long-message sigGen dispatcher (slhdsa_long_msg.ts), implementation
+// in src/slhdsa.rs. Selected by the same --cipher slhdsa switch.
+// ────────────────────────────────────────────────────────────────────────────
+
+fn run_slhdsa_long_msg(use_color: bool) -> bool {
+    let path = vector_path("slhdsa_long_msg.ts");
+    print_section("SLH-DSA, FIPS 205 (long-message sigGen, SHAKE-fast subset)");
+    println!("Reading vectors from {}\n", path.display());
+
+    let src = match fs::read_to_string(&path) {
+        Ok(s)  => s,
+        Err(e) => {
+            eprintln!("{}", colorize(use_color, RED, &format!("✗ failed to read {}: {}", path.display(), e)));
+            return false;
+        }
+    };
+
+    let vectors = parse::parse_slhdsa_long_msg_array(&src, "slhdsa_long_msg");
+    println!("Parsed {} vectors\n", vectors.len());
+    if vectors.is_empty() {
+        eprintln!("{}", colorize(use_color, RED, "✗ no vectors parsed"));
+        return false;
+    }
+
+    let mut all_ok = true;
+    let mut count_ok: usize = 0;
+    let mut count_fail: usize = 0;
+    for v in &vectors {
+        let (ok, log) = slhdsa::verify_long_msg(v);
+        if ok {
+            count_ok += 1;
+        } else {
+            print_log(&log, use_color);
+            println!();
+            count_fail += 1;
+            all_ok = false;
+        }
+    }
+    println!(
+        "SLH-DSA long-msg: {} ok, {} failed (out of {} total)",
+        count_ok, count_fail, count_ok + count_fail,
+    );
+    all_ok
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // PQ-only hybrid dispatcher (sign_hybrid_pq.ts), implementation in
 // src/hybrid_pq.rs. Three composite KAT vectors, one per format byte.
 // ────────────────────────────────────────────────────────────────────────────
@@ -1808,6 +1854,7 @@ fn main() -> ExitCode {
     if want_mlkem       { if !run_mlkem(use_color)       { all_ok = false; } }
     if want_mldsa       { if !run_mldsa(use_color)       { all_ok = false; } }
     if want_slhdsa      { if !run_slhdsa(use_color)      { all_ok = false; } }
+    if want_slhdsa      { if !run_slhdsa_long_msg(use_color) { all_ok = false; } }
     if want_hybrid_pq        { if !run_hybrid_pq(use_color)        { all_ok = false; } }
     if want_hybrid_classical { if !run_hybrid_classical(use_color) { all_ok = false; } }
     if want_kmac        { if !run_kmac(use_color)        { all_ok = false; } }

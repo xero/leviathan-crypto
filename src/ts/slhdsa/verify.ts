@@ -22,12 +22,13 @@
 // src/ts/slhdsa/verify.ts
 //
 // SLH-DSA verify drivers, FIPS 205 §10.3 wrappers around the WASM
-// slhVerifyInternal entry point (FIPS 205 §9.3 Algorithm 20).
+// streaming verify entry points (FIPS 205 §9.3 Algorithm 20).
 //
 // Two drivers:
-//   • slhVerifyInternalTs, writes (pk ‖ M' ‖ sig) into INPUT, runs
-//     slhVerifyInternal, returns a boolean. M' is the already-domain-
-//     separated bytes built by the caller.
+//   • slhVerifyInternalTs, stages pk and sig in fixed INPUT slots, streams
+//     M' through the MSG window into H_msg, returns a boolean. M' is the
+//     already-domain-separated bytes built by the caller; its length is
+//     unbounded, as in FIPS 205.
 //   • verifyWithPrehash, builds the HashSLH-DSA M' from
 //     (digest, oid(ph), ctx) and forwards. Mirrors
 //     src/ts/mldsa/verify.ts:verifyWithPrehash.
@@ -45,20 +46,20 @@ import type { SlhDsaExports } from './types.js';
 import type { SlhDsaParams } from './params.js';
 import { wipe } from '../utils.js';
 import { type PreHashAlgorithm, constructMPrimeHash } from './prehash.js';
+import { absorbMPrime } from './sign.js';
 
 /**
- * Drive slhVerifyInternal with caller-built M' bytes.
+ * Verify caller-built M' bytes via the streaming entry points.
  *
- * Layout written into INPUT (per src/asm/slhdsa/slh.ts §slhVerifyInternal):
- *   INPUT = pk (2n) ‖ M' (msgLen) ‖ sig (sigBytes)
+ * Layout (per src/asm/slhdsa/slh.ts §slh_verify_internal):
+ *   INPUT_OFFSET = pk (2n); SIG_IN_OFFSET = sig (sigBytes);
+ *   M' chunks at MSG_OFFSET
  *
- * The caller has already filtered wrong-length pk and sig (the public
- * verify*() surface returns false for those before calling this driver).
- * Inside this function, length-mismatch only manifests if pk / sig were
- * truncated post-validation; we defensively re-check to keep the WASM
- * call within its declared INPUT bounds.
+ * The public verify*() surface returns false for wrong-length pk and sig
+ * before calling this driver. The check is repeated here because this is
+ * the staging boundary: an oversize sig would run into the MSG window.
  *
- * Returns true iff slhVerifyInternal returns 1 (the §9.3 constant-time
+ * Returns true iff slhVerifyFinish returns 1 (the §9.3 constant-time
  * PK.root comparison succeeded plus all FORS / hypertree path checks).
  */
 export function slhVerifyInternalTs(
@@ -68,21 +69,20 @@ export function slhVerifyInternalTs(
 	MPrime: Uint8Array,
 	sig:    Uint8Array,
 ): boolean {
-	const inOff  = x.getInputOffset();
-	const pkLen  = params.pkBytes;
-	const msgLen = MPrime.length;
-	const sigLen = sig.length;
-	const inputTotal = pkLen + msgLen + sigLen;
+	if (pk.length !== params.pkBytes || sig.length !== params.sigBytes) return false;
+	const inOff = x.getInputOffset();
+	const inEnd = x.getMsgOffset() + x.getMsgSize();
 
 	const mem = new Uint8Array(x.memory.buffer);
 	try {
 		params.wasmSelector();
 
-		mem.set(pk,     inOff);
-		mem.set(MPrime, inOff + pkLen);
-		mem.set(sig,    inOff + pkLen + msgLen);
+		mem.set(pk,  inOff);
+		mem.set(sig, x.getSigInOffset());
 
-		return x.slhVerifyInternal(msgLen) === 1;
+		x.slhVerifyBegin();
+		absorbMPrime(x, mem, MPrime);
+		return x.slhVerifyFinish() === 1;
 	} catch {
 		// FIPS 205 §10.3 verify is a pure predicate. Any unexpected
 		// exception (out-of-memory, kernel argument error) is treated
@@ -91,7 +91,7 @@ export function slhVerifyInternalTs(
 		// driver, so swallowing here cannot mask a contract bug.
 		return false;
 	} finally {
-		mem.fill(0, inOff, inOff + inputTotal);
+		mem.fill(0, inOff, inEnd);
 		x.wipeBuffers();
 	}
 }

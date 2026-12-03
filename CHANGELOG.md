@@ -2,6 +2,20 @@
 
 ## v3.0.2
 
+### Fixed
+
+- **SLH-DSA long-message signatures.** SLH-DSA sign staged
+  `sk || M' || opt_rand`, and verify staged `pk || M' || sig`, in the 60 KB
+  WASM input region with no length check. An M' longer than about 60 KB
+  overlapped the signature output region, and sign returned a wrong
+  signature. Sign and verify now stream M' through a fixed 11 KB window, so
+  message length is unbounded, as FIPS 205 specifies. The single-shot
+  `slhSignInternal` and `slhVerifyInternal` WASM exports reject any layout
+  that would run past the input region; sign traps and verify returns 0.
+  Reported by [NEUZhangy](https://github.com/NEUZhangy) and coordinated by
+  [w93163red](https://github.com/w93163red). See
+  [GHSA-65q8-hj62-wj77](https://github.com/xero/leviathan-crypto/security/advisories/GHSA-65q8-hj62-wj77).
+
 ### Security
 
 - **Wiki workflow injection.** The wiki publish workflow passes the

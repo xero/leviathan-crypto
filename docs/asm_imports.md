@@ -199,10 +199,11 @@ params.ts
   <- hashes.ts, wots.ts, fors.ts, xmss.ts, hypertree.ts, slh.ts (n / h / d / h' / a / k / lg_w per parameter set)
 
 buffers.ts
-  <- every other file (INPUT / OUT / STATE / SCRATCH offsets, ADRS_OFFSET, PARAMS_OFFSET)
+  <- every other file (INPUT / OUT / STATE / SCRATCH offsets, SIG_IN / MSG streaming slots, ADRS_OFFSET, PARAMS_OFFSET)
 
 keccak.ts
   <- hashes.ts (embedded SHAKE128 / SHAKE256 sponge state; verbatim port from src/asm/sha3/)
+  <- slh.ts (keccakAbsorbAt for streamed M chunks, keccakSqueezeTo for R and the H_msg digest)
 
 address.ts
   <- hashes.ts, wots.ts, fors.ts, xmss.ts, hypertree.ts (32-byte ADRS struct, BE-32 limbs, FIPS 205 §4.2)
@@ -223,7 +224,7 @@ hypertree.ts
   <- slh.ts (hypertree composition, §7)
 
 slh.ts
-  <- index.ts (slhKeygenInternal / slhSignInternal / slhVerifyInternal, §9 Algorithms 18 / 19 / 20)
+  <- index.ts (slhKeygenInternal; streaming slhSignBegin / slhMsgAbsorb / slhSignDigest / slhSignFinish / slhVerifyBegin / slhVerifyFinish; single-shot slhSignInternal / slhVerifyInternal; §9 Algorithms 18 / 19 / 20)
 
 index.ts
   re-exports: buffers + params + address + hashes + wots + fors + xmss + hypertree + slh

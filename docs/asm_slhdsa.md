@@ -63,10 +63,18 @@ mirrors `src/asm/sha3/buffers.ts` so the verbatim port stays readable
 side-by-side with the sha3 source.
 
 **Algorithm composition in WASM.** Unlike `mldsa.wasm`, the top-level
-FIPS 205 §9 entry points (Algorithms 18/19/20: `slhKeygenInternal`,
-`slhSignInternal`, `slhVerifyInternal`) are implemented inside the
-module. The TS layer marshals `INPUT` and reads `OUT`; the algorithm
-itself, including WOTS+/FORS/XMSS/hypertree composition, runs in WASM.
+FIPS 205 §9 entry points (Algorithms 18/19/20) are implemented inside the
+module: `slhKeygenInternal`, the streaming sign and verify sequences
+(`slhSignBegin` through `slhSignFinish`, `slhVerifyBegin` through
+`slhVerifyFinish`), and the bounded single-shot `slhSignInternal` /
+`slhVerifyInternal`. The TS layer stages keys and message chunks in
+`INPUT` and reads `OUT`; the algorithm itself, including
+WOTS+/FORS/XMSS/hypertree composition, runs in WASM.
+
+**Unbounded messages.** FIPS 205 places no bound on |M|. The streaming
+entry points absorb M through a fixed window inside `INPUT`, so message
+length does not depend on the size of linear memory. The TS wrapper uses
+the streaming entry points for every message.
 
 ---
 
@@ -77,9 +85,14 @@ Defined in `src/asm/slhdsa/buffers.ts`. All offsets in bytes from base 0.
 ```
 Offset    Size      Region        Purpose
 ─────────────────────────────────────────────────────────────────────
-0x00000   60 KB     INPUT         sk ‖ M ‖ opt_rand (sign);
-                                  pk ‖ M ‖ sig (verify);
+0x00000   60 KB     INPUT         streaming slots below (sign, verify);
+                                  sk ‖ M ‖ opt_rand or pk ‖ M ‖ sig
+                                  (single-shot sign, verify);
                                   SK.seed ‖ SK.prf ‖ PK.seed (keygen)
+  0x00000   256 B     KEYS        sk ‖ opt_rand (sign), pk (verify)
+  0x00100   49 KB     SIG_IN      verify signature (49856 max, ends
+                                  0x0C3C0)
+  0x0C400   11 KB     MSG         M chunk window (11264 B)
 0x0F000   52 KB     OUT           signature output (49856 max for 256f
                                   plus slack); SK ‖ PK for keygen
 0x1C000   4 KB      STATE         ADRS scratch, PARAMS slot, WOTS+/FORS/
@@ -89,9 +102,16 @@ Offset    Size      Region        Purpose
 0x1F000   END       124 KB total, fits in 2 WASM pages (128 KB)
 ```
 
-ACVP messages reach 8 KB; the 256f verify worst case is
-`pk (64) + M (8192) + sig (49856) = 58112` bytes, leaving ~2.4 KB of
-slack inside INPUT.
+The streaming entry points never hold M whole. M passes through the MSG
+window in chunks of at most `MSG_SIZE` bytes while keys, `opt_rand`, and
+the verify signature sit in fixed slots. KEYS holds at most 5·n = 160
+bytes, SIG_IN ends below `MSG_OFFSET`, and MSG runs to the end of INPUT
+at `OUT_OFFSET`. `getInputOffset`, `getSigInOffset`, `getMsgOffset`, and
+`getMsgSize` expose the slots.
+
+The single-shot entry points lay M out whole inside INPUT and refuse any
+layout that would run past `INPUT_SIZE` (61440 bytes). The bounds are
+listed under [I/O layouts per entry point](#io-layouts-per-entry-point).
 
 ### STATE sub-layout
 
@@ -149,15 +169,51 @@ slhKeygenInternal():
   SK    = SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root                  (§9.1 Fig 15)
   PK    = PK.seed ‖ PK.root                                     (§9.1 Fig 16)
 
-slhSignInternal(msgLen):
-  INPUT = SK (4·n) ‖ M (msgLen) ‖ opt_rand (n)
+slhSignBegin / slhMsgAbsorb / slhSignDigest / slhSignFinish (streaming):
+  KEYS  = SK (4·n) ‖ opt_rand (n)                               (at INPUT_OFFSET)
+  MSG   = M chunk (len ≤ MSG_SIZE)                              (at MSG_OFFSET)
   OUT   = SIG (sigBytes)
   SIG   = R (n) ‖ SIG_FORS (k·(a+1)·n) ‖ SIG_HT ((h + d·len)·n)
 
-slhVerifyInternal(msgLen):
+slhVerifyBegin / slhMsgAbsorb / slhVerifyFinish (streaming):
+  KEYS   = PK (2·n)                                             (at INPUT_OFFSET)
+  SIG_IN = SIG (sigBytes)                                       (at SIG_IN_OFFSET)
+  MSG    = M chunk (len ≤ MSG_SIZE)                             (at MSG_OFFSET)
+  return 1 if verify ok, else 0
+
+slhSignInternal(msgLen), single-shot, msgLen ≤ INPUT_SIZE - 5·n:
+  INPUT = SK (4·n) ‖ M (msgLen) ‖ opt_rand (n)
+  OUT   = SIG (sigBytes)
+
+slhVerifyInternal(msgLen), single-shot, msgLen ≤ INPUT_SIZE - 2·n - sigBytes:
   INPUT = PK (2·n) ‖ M (msgLen) ‖ SIG (sigBytes)
   return 1 if verify ok, else 0
 ```
+
+Streaming sign runs `slhSignBegin()`, then `slhMsgAbsorb(len)` once per
+M chunk written to MSG, then `slhSignDigest()`, then the same chunks
+through `slhMsgAbsorb` a second time, then `slhSignFinish()`. M is
+absorbed twice because H_msg (FIPS 205 §9.2 Algorithm 19 line 5) takes
+R, and R is PRF_msg over all of M (line 3). Streaming verify absorbs M
+once, running `slhVerifyBegin()`, `slhMsgAbsorb(len)` per chunk, then
+`slhVerifyFinish()`. The open sponge lives in SCRATCH between calls, so
+a sequence must run in this order under one parameter set, with no other
+hash call in between.
+
+The single-shot bounds work out as follows (bytes of M):
+
+| Parameter Set | `slhSignInternal` | `slhVerifyInternal` |
+|---------------|-------------------|---------------------|
+| SLH-DSA-128f  | 61360             | 44320               |
+| SLH-DSA-192f  | 61320             | 25728               |
+| SLH-DSA-256f  | 61280             | 11520               |
+
+Past its bound `slhSignInternal` traps (`unreachable`). R lands in OUT
+before H_msg reads M a second time, so a longer layout would hash
+overwritten bytes. Past its bound `slhVerifyInternal` returns 0 without
+reading M. Both compare as unsigned, so a negative `msgLen` is out of
+bounds too. Unit tests and the ACVP harness drive the single-shot forms;
+the TS wrapper does not call them.
 
 `opt_rand` is whatever the caller wrote: random `n` bytes for hedged
 signing, PK.seed for the deterministic variant (FIPS 205 §9.2 line 2),
@@ -182,8 +238,9 @@ function wipeBuffers(): void
 ```
 
 Zeroes OUT, STATE, and SCRATCH in that order. INPUT is caller-supplied
-material so the library does not own its zeroing; the TS wrapper wipes
-its own input buffers per the universal hygiene rule.
+material so the WASM module does not zero it; the TS wrapper does. The
+sign and verify drivers zero the whole 60 KB INPUT region (KEYS, SIG_IN,
+and MSG) in `finally`, and `keygenDerand` zeroes its 3·n-byte seed.
 
 The TypeScript wrapper calls `wipeBuffers()` in `SlhDsaBase.dispose()`.
 Per-op secret residue is also wiped at the end of each public method;
@@ -195,7 +252,7 @@ Per-op secret residue is also wiped at the end of each public method;
 
 | File           | Contents                                                                                              |
 |----------------|-------------------------------------------------------------------------------------------------------|
-| `buffers.ts`   | Static buffer offsets, PARAMS slot, parameter-set selectors, `wipeBuffers`, module identity getters.  |
+| `buffers.ts`   | Static buffer offsets, INPUT streaming slots, PARAMS slot, parameter-set selectors, `wipeBuffers`, module identity getters. |
 | `params.ts`    | Per-set numeric constants from FIPS 205 §11.1 Table 2 (n, h, d, h′, k, a, m, sizes).                  |
 | `address.ts`   | 32-byte ADRS struct (FIPS 205 §4.2 Fig 2), big-endian field accessors, type-tag constants.            |
 | `keccak.ts`    | Embedded Keccak-f[1600] permutation, SHAKE128/SHAKE256 sponge (FIPS 202 §3, §6.2).                    |
@@ -204,7 +261,7 @@ Per-op secret residue is also wiped at the end of each public method;
 | `fors.ts`      | FORS sk-gen, node, sign, pk-from-sig (FIPS 205 §8 Algorithms 14-17).                                  |
 | `xmss.ts`      | XMSS node, sign, pk-from-sig (FIPS 205 §6 Algorithms 9-11).                                           |
 | `hypertree.ts` | Hypertree sign and verify (FIPS 205 §7 Algorithms 12-13).                                             |
-| `slh.ts`       | Top-level §9 entry points: keygen, sign, verify (Algorithms 18-20).                                   |
+| `slh.ts`       | Top-level §9 entry points: keygen, streaming and single-shot sign and verify (Algorithms 18-20).      |
 | `index.ts`     | Public exports re-exposed from the files above, plus `_test*` fixtures for layer-level unit tests.    |
 
 ---
@@ -214,7 +271,9 @@ Per-op secret residue is also wiped at the end of each public method;
 ### Buffer offset getters
 
 `getInputOffset`, `getOutOffset`, `getStateOffset`, `getScratchOffset`,
-`getAdrsOffset`, `getParamsOffset`.
+`getAdrsOffset`, `getParamsOffset`. The INPUT streaming slots add
+`getSigInOffset`, `getMsgOffset`, and `getMsgSize`; KEYS sits at
+`getInputOffset`.
 
 ### Parameter-set selectors
 
@@ -293,6 +352,12 @@ because the byte pattern is the same shape: `PK.seed ‖ ADRS ‖ tail`.
 Output length is `n` bytes (read from the PARAMS slot). `Hmsg` output
 length is `m` bytes.
 
+`PRFmsg` and `Hmsg` each end in an arbitrary-length M. The unexported
+helpers `slhPRFmsgStart` (absorbs `SK.prf ‖ opt_rand`) and
+`slhHmsgStart` (absorbs `R ‖ PK.seed ‖ PK.root`) leave the sponge open
+so M can follow in pieces. `slhPRFmsg`, `slhHmsg`, and the streaming
+entry points all build on them.
+
 ### Raw Keccak / SHAKE primitives
 
 ```typescript
@@ -311,14 +376,31 @@ SHAKE directly. Higher-level callers prefer the §11.2 hash family above.
 
 ```typescript
 function slhKeygenInternal(): void                     // FIPS 205 §9.1 Algorithm 18
+
+// Streaming, FIPS 205 §9.2 Algorithm 19
+function slhSignBegin(): void                          // clear ADRS, open PRF_msg over SK.prf ‖ opt_rand
+function slhMsgAbsorb(len: i32): void                  // absorb len bytes from MSG (sign and verify)
+function slhSignDigest(): void                         // squeeze R into OUT, open H_msg
+function slhSignFinish(): void                         // squeeze m-byte digest, FORS + hypertree sign
+
+// Streaming, FIPS 205 §9.3 Algorithm 20
+function slhVerifyBegin(): void                        // clear ADRS, open H_msg with R from SIG_IN
+function slhVerifyFinish(): i32                        // squeeze m-byte digest, FORS + hypertree verify
+
+// Single-shot, bounded to INPUT
 function slhSignInternal(msgLen: i32): void            // FIPS 205 §9.2 Algorithm 19
 function slhVerifyInternal(msgLen: i32): i32           // FIPS 205 §9.3 Algorithm 20
 ```
 
-`slhVerifyInternal` returns 1 on success, 0 on failure. The length
-check on Algorithm 20 line 1 is the caller's responsibility; the TS
-layer presents `sig` as a `Uint8Array` of length `sigBytes` and the
-WASM layout assumes that contract holds.
+`slhMsgAbsorb` traps when `len` exceeds `MSG_SIZE` (unsigned compare, so
+a negative `len` traps too). The streaming and single-shot forms share
+the digest-driven FORS and hypertree code, so they produce identical
+signatures and verdicts for any M that fits the single-shot bound.
+
+`slhVerifyFinish` and `slhVerifyInternal` return 1 on success, 0 on
+failure. The length check on Algorithm 20 line 1 is the caller's
+responsibility; the TS layer presents `sig` as a `Uint8Array` of length
+`sigBytes` and the WASM layout assumes that contract holds.
 
 ### Test-only exports
 
@@ -339,8 +421,8 @@ _testXmssPairBase, _testHtRootOffset
 ```
 
 These are NOT part of the consumer-facing `SlhDsaExports` interface.
-Consumers drive WOTS+/FORS/XMSS/hypertree only through
-`slhSignInternal` and `slhVerifyInternal`. The underscore prefix
+Consumers drive WOTS+/FORS/XMSS/hypertree only through the §9 sign and
+verify entry points. The underscore prefix
 follows the codebase convention for module-internal exports.
 
 ---
