@@ -11,7 +11,7 @@ How to run leviathan-crypto under a strict Content-Security-Policy (CSP). The li
 > - [Minimal policies](#minimal-policies)
 > - [Pool workers and worker-src](#pool-workers-and-worker-src)
 > - [Strict CSP without blob:](#strict-csp-without-blob)
-> - [Worked example](#worked-example)
+> - [Worked examples](#worked-examples)
 > - [Cross-References](#cross-references)
 
 ---
@@ -54,7 +54,7 @@ The library never injects styles, loads images or fonts, uses `eval`, or reads f
 - `'unsafe-inline'`. No inline scripts and no inline styles.
 - `style-src`, `img-src`, `font-src`. No stylesheets, images, or fonts.
 
-If your application needs any of these, that is your application's requirement, not the library's. The [worked example](#worked-example) below separates the two.
+If your application needs any of these, that is your application's requirement, not the library's. The [worked examples](#worked-examples) below separate the two.
 
 ---
 
@@ -145,9 +145,13 @@ Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval
 
 ---
 
-## Worked example
+## Worked examples
 
-A real consumer application ships a policy in this shape. Most of it is the application's own surface; only two directives exist for the library. This version uses `worker-src 'self'` with the [same-origin worker override](#strict-csp-without-blob), so the pool works on Chromium, Firefox, and WebKit alike. The table separates the library directives from the application's.
+Two shapes cover most deployments. An application that spawns `SealStreamPool` needs a `worker-src`; a single-file SPA that uses only per-message `Seal`/`Open` needs none. In both, one or two directives belong to the library and the rest is the application's own surface.
+
+### With the pool
+
+An application that runs `SealStreamPool` ships a policy in this shape. This version uses `worker-src 'self'` with the [same-origin worker override](#strict-csp-without-blob), so the pool works on Chromium, Firefox, and WebKit alike. The table separates the library directives from the application's.
 
 ```
 default-src 'none';
@@ -172,6 +176,31 @@ frame-ancestors 'none'
 | `connect-src 'self' wss: ws://...` | Application | WebSockets. The library needs `connect-src` only for `URL`/`Response` WasmSources. |
 | `img-src 'self' data: blob:` | Application | The library loads no images. |
 | `default-src`, `font-src`, `base-uri`, `object-src`, `form-action`, `frame-ancestors` | Application | General hardening, unrelated to the library. |
+
+### Single-file SPA, no pool
+
+An application that uses only per-message `Seal`/`Open`, never `SealStreamPool`, spawns no worker. Every module compiles and runs as WASM on the main thread, so the policy drops `worker-src` entirely and `default-src 'none'` denies workers outright. When the build also inlines its bundle into one file, `script-src` is a single hash with no `'self'`.
+
+```
+default-src 'none';
+script-src 'wasm-unsafe-eval' 'sha256-…';
+style-src 'unsafe-inline';
+connect-src 'self' wss: ws://localhost:* ws://127.0.0.1:*;
+img-src 'self' data: blob:;
+font-src 'none';
+base-uri 'none';
+object-src 'none';
+form-action 'none'
+```
+
+Three things differ from the pool policy above.
+
+- **No `worker-src`.** Nothing is spawned, so the directive is absent and `default-src 'none'` blocks workers by default.
+- **`script-src` is one hash, no `'self'`.** The whole bundle, library included, is inlined, so there is no external script to allow.
+- **No `frame-ancestors`.** It is ignored in a `<meta>` CSP (see the [meta tag note](#meta-tag-form)). Enforce clickjacking protection as an HTTP response header instead, either `frame-ancestors` in a header-delivered CSP or `X-Frame-Options: DENY`.
+
+> [!TIP]
+> COVCOM, one of leviathan-crypto's featured demo apps, ships exactly this single-file SPA policy and sets `X-Frame-Options: DENY` at its Caddy layer. See its [deployment hardening notes](https://github.com/xero/covcom/blob/main/SECURITY.md#deployment-hardening).
 
 ---
 

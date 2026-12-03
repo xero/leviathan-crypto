@@ -502,3 +502,12 @@ All tests run in three browsers: Chromium, Firefox, and WebKit.
 | [fortuna.md](./fortuna.md) | Fortuna CSPRNG (tested primitive) |
 | [utils.md](./utils.md) | Encoding utilities and `constantTimeEqual` (tested primitives) |
 | [types.md](./types.md) | Public interfaces verified by the test suite |
+
+---
+
+## Firefox e2e timing
+
+> [!IMPORTANT]
+> Playwright's bundled Firefox runs WASM roughly 20x slower than the Firefox people actually install. Its optimizing JIT tier never engages, so every kernel sits on the baseline compiler at a flat throughput (ChaCha20 measures ~24 MB/s scalar and ~57 MB/s SIMD, against ~500 and ~1300 on Chromium and WebKit). Stock Firefox 149 runs these kernels at full speed, matching the other engines.
+>
+> This is a test-harness artifact, not a library bug and not a real-user problem. If a Firefox e2e timing budget needs extra headroom to stay green, the headroom exists because Playwright's Firefox is slow at WASM, not because the kernels are slow. Do not try to optimize a library that is already fast on every real engine. A true cross-engine performance gate has to run in stock browsers, not Playwright's Firefox.

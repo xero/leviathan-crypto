@@ -49,6 +49,8 @@ Two hierarchies, one suite extension point. Tier = data shape. Suite = crypto ch
 
 8. **Ratchet = KDF primitives, not a session.** Forward secrecy + post-compromise security primitives only. State machine, message counters, header format, epoch orchestration, transport = app concerns. NOT a drop-in Signal client.
 
+9. **Stream plaintext chunk ≤ 64 KiB.** `SealStream.push` / `SealStreamPool.seal` cap each plaintext chunk at the suite's `wasmChunkSize` (65536; Serpent reserves 16B for PKCS7). The `chunkSize` opt is validated only `CHUNK_MIN..CHUNK_MAX` at construct, then throws `plaintext exceeds N bytes, split into smaller chunks` at call time. To bound memory or wire-frame size, send more chunks; never raise `chunkSize`. (`Seal` one-shot caps at `CHUNK_MAX`.)
+
 ## Subpath imports
 
 Pattern: `leviathan-crypto/<mod>` exports `<mod>Init(source)`; `leviathan-crypto/<mod>/embedded` exports `<mod>Wasm`. Twelve modules: `serpent`, `chacha20`, `aes`, `sha2`, `sha3`, `keccak`, `mlkem`, `mldsa`, `slhdsa`, `blake3`, `curve25519`, `p256`.
